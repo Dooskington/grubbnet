@@ -2,7 +2,7 @@ use crate::{
     buffer::{NetworkBuffer, MAX_BUFFER_SIZE},
     error::{Error, Result},
     packet::{
-        parse_packet_header, serialize_packet, HeaderParse, Packet, PacketBody,
+        parse_packet_header, serialize_shared_packet, HeaderParse, Packet, PacketBody,
         MAX_PACKET_BODY_SIZE, PACKET_HEADER_SIZE,
     },
     read_into_buffer, send_bytes, PacketRecipient, ReadOutcome,
@@ -14,6 +14,7 @@ use mio::{
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
+    sync::Arc,
 };
 
 const LOCAL_TOKEN: Token = Token(0);
@@ -35,7 +36,7 @@ pub struct Connection {
     socket: TcpStream,
     is_disconnected: bool,
     buffer: NetworkBuffer,
-    outgoing_packets: VecDeque<Box<dyn PacketBody>>,
+    outgoing_frames: VecDeque<Arc<[u8]>>,
     outgoing_buffer: Vec<u8>,
 }
 
@@ -46,9 +47,30 @@ impl Connection {
             socket,
             is_disconnected: false,
             buffer: NetworkBuffer::new(),
-            outgoing_packets: VecDeque::new(),
+            outgoing_frames: VecDeque::new(),
             outgoing_buffer: Vec::new(),
         }
+    }
+}
+
+/// A packet on its way to any number of connections, serialized once for the first of them.
+struct SharedFrame {
+    packet: Box<dyn PacketBody>,
+    bytes: Option<Arc<[u8]>>,
+}
+
+impl SharedFrame {
+    fn queue_on(&mut self, connection: &mut Connection) -> Result<()> {
+        let bytes = match &self.bytes {
+            Some(bytes) => Arc::clone(bytes),
+            None => {
+                let bytes = serialize_shared_packet(self.packet.as_ref())?;
+                self.bytes = Some(Arc::clone(&bytes));
+                bytes
+            }
+        };
+        connection.outgoing_frames.push_back(bytes);
+        Ok(())
     }
 }
 
@@ -130,43 +152,57 @@ impl Server {
     /// Send a boxed packet.
     /// Similar to `send`, but this is moreuseful when you have a boxed packet already and don't want
     /// to cast it to a concrete type before sending it.
+    ///
+    /// The packet is serialized once, for its first connected recipient, and every recipient
+    /// shares the bytes. A packet that fails to serialize is logged and dropped.
     pub fn send_boxed(&mut self, recipient: PacketRecipient, packet_boxed: Box<dyn PacketBody>) {
+        if let Err(e) = self.queue(recipient, packet_boxed) {
+            eprintln!("Failed to serialize packet! {}", e);
+        }
+    }
+
+    fn queue(&mut self, recipient: PacketRecipient, packet: Box<dyn PacketBody>) -> Result<()> {
+        let mut frame = SharedFrame {
+            packet,
+            bytes: None,
+        };
         match recipient {
             PacketRecipient::All => {
-                for (_, connection) in self.connections.iter_mut() {
-                    connection.outgoing_packets.push_back(packet_boxed.clone());
+                for connection in self.connections.values_mut() {
+                    frame.queue_on(connection)?;
                 }
             }
-            PacketRecipient::Single(t) => {
-                if let Some(connection) = self.connections.get_mut(&t) {
-                    connection.outgoing_packets.push_back(packet_boxed);
+            PacketRecipient::Single(token) => {
+                if let Some(connection) = self.connections.get_mut(&token) {
+                    frame.queue_on(connection)?;
                 }
             }
-            PacketRecipient::Exclude(t) => {
-                let filtered = self.connections.iter_mut().filter(|(tok, _c)| tok.0 != t.0);
-                for (_token, connection) in filtered {
-                    connection.outgoing_packets.push_back(packet_boxed.clone());
+            PacketRecipient::Exclude(excluded) => {
+                for (token, connection) in self.connections.iter_mut() {
+                    if *token != excluded {
+                        frame.queue_on(connection)?;
+                    }
                 }
             }
-            PacketRecipient::ExcludeMany(filter) => {
-                let filtered = self
-                    .connections
-                    .iter_mut()
-                    .filter(|(tok, _c)| !filter.contains(tok));
-                for (_token, connection) in filtered {
-                    connection.outgoing_packets.push_back(packet_boxed.clone());
+            PacketRecipient::ExcludeMany(mut excluded) => {
+                excluded.sort_unstable();
+                for (token, connection) in self.connections.iter_mut() {
+                    if excluded.binary_search(token).is_err() {
+                        frame.queue_on(connection)?;
+                    }
                 }
             }
-            PacketRecipient::Include(targets) => {
-                let filtered = self
-                    .connections
-                    .iter_mut()
-                    .filter(|(tok, _c)| targets.contains(tok));
-                for (_token, connection) in filtered {
-                    connection.outgoing_packets.push_back(packet_boxed.clone());
+            PacketRecipient::Include(mut targets) => {
+                targets.sort_unstable();
+                targets.dedup();
+                for token in targets {
+                    if let Some(connection) = self.connections.get_mut(&token) {
+                        frame.queue_on(connection)?;
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     /// Runs a network tick, which sends/receives packets based on socket readiness, as well as accepts new connections.
@@ -355,19 +391,11 @@ impl Server {
 
                     // Handle writing
                     if event.is_writable() {
-                        // Serialize any newly queued packets onto the end of the outgoing
-                        // byte buffer, preserving send order.
-                        while let Some(packet) = conn.outgoing_packets.pop_front() {
-                            let data = match serialize_packet(packet) {
-                                Ok(d) => d,
-                                Err(e) => {
-                                    eprintln!("Failed to serialize packet! {}", e);
-                                    continue;
-                                }
-                            };
-
-                            conn.outgoing_buffer.extend_from_slice(&data);
-                            net_events.push(ServerEvent::SentPacket(token, data.len()));
+                        // Append any newly queued packets to the outgoing byte buffer,
+                        // preserving send order.
+                        while let Some(frame) = conn.outgoing_frames.pop_front() {
+                            conn.outgoing_buffer.extend_from_slice(&frame);
+                            net_events.push(ServerEvent::SentPacket(token, frame.len()));
                         }
 
                         // Flush as much of the outgoing buffer as the socket will accept.
@@ -432,5 +460,139 @@ impl Server {
         self.connections.retain(|_, v| !v.is_disconnected);
 
         net_events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Read,
+        net::TcpStream as Peer,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct CountedPacket {
+        body: Vec<u8>,
+        serializations: Arc<AtomicUsize>,
+    }
+
+    impl PacketBody for CountedPacket {
+        fn box_clone(&self) -> Box<dyn PacketBody> {
+            Box::new(CountedPacket {
+                body: self.body.clone(),
+                serializations: Arc::clone(&self.serializations),
+            })
+        }
+
+        fn serialize(&self) -> Result<Vec<u8>> {
+            self.serializations.fetch_add(1, Ordering::Relaxed);
+            Ok(self.body.clone())
+        }
+
+        fn deserialize(_data: &[u8]) -> Result<Self> {
+            Err(Error::InvalidData)
+        }
+
+        fn id(&self) -> u8 {
+            0x42
+        }
+    }
+
+    fn connect(server: &mut Server) -> (Token, Peer) {
+        let peer = Peer::connect(server.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            for event in server.tick() {
+                if let ServerEvent::ClientConnected(token, _) = event {
+                    return (token, peer);
+                }
+            }
+        }
+        panic!("the server never accepted the connection");
+    }
+
+    /// Ticks until `count` packets have been written, returning the size of each.
+    fn flush(server: &mut Server, count: usize) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        let deadline = Instant::now() + TIMEOUT;
+        while sizes.len() < count && Instant::now() < deadline {
+            for event in server.tick() {
+                if let ServerEvent::SentPacket(_, size) = event {
+                    sizes.push(size);
+                }
+            }
+        }
+        sizes
+    }
+
+    fn assert_receives(peer: &mut Peer, bodies: &[u8]) {
+        for &body in bodies {
+            let mut frame = [0; 4];
+            peer.read_exact(&mut frame).unwrap();
+            assert_eq!(frame, [0, 1, 0x42, body]);
+        }
+    }
+
+    #[test]
+    fn each_packet_is_serialized_once_and_reaches_only_its_recipients_in_order() {
+        let mut server = Server::host("127.0.0.1", 0, 8).unwrap();
+        let (a, mut first) = connect(&mut server);
+        let (b, mut second) = connect(&mut server);
+        let (c, mut third) = connect(&mut server);
+        let unknown = Token(usize::MAX);
+        let serializations = Arc::new(AtomicUsize::new(0));
+
+        for (body, recipient) in [
+            (0, PacketRecipient::Include(vec![])),
+            (1, PacketRecipient::Include(vec![a, b, a, unknown])),
+            (2, PacketRecipient::Single(b)),
+            (3, PacketRecipient::All),
+            (4, PacketRecipient::Exclude(c)),
+            (5, PacketRecipient::ExcludeMany(vec![b, a, b])),
+            (6, PacketRecipient::Include(vec![c])),
+            (7, PacketRecipient::Single(unknown)),
+        ] {
+            let packet = CountedPacket {
+                body: vec![body],
+                serializations: Arc::clone(&serializations),
+            };
+            server.send(recipient, packet);
+        }
+
+        assert_eq!(
+            serializations.load(Ordering::Relaxed),
+            6,
+            "packets with no connected recipient are never serialized"
+        );
+        assert_eq!(flush(&mut server, 10), [4; 10]);
+        assert_receives(&mut first, &[1, 3, 4]);
+        assert_receives(&mut second, &[1, 2, 3, 4]);
+        assert_receives(&mut third, &[3, 5, 6]);
+    }
+
+    #[test]
+    fn a_packet_that_fails_to_serialize_is_dropped_without_disturbing_the_queue() {
+        let mut server = Server::host("127.0.0.1", 0, 8).unwrap();
+        let (_, mut first) = connect(&mut server);
+        let (_, mut second) = connect(&mut server);
+        let serializations = Arc::new(AtomicUsize::new(0));
+
+        for body in [vec![1], vec![0; MAX_PACKET_BODY_SIZE], vec![2]] {
+            let packet = CountedPacket {
+                body,
+                serializations: Arc::clone(&serializations),
+            };
+            server.send(PacketRecipient::All, packet);
+        }
+
+        assert_eq!(serializations.load(Ordering::Relaxed), 3);
+        assert_eq!(flush(&mut server, 4), [4; 4]);
+        assert_receives(&mut first, &[1, 2]);
+        assert_receives(&mut second, &[1, 2]);
     }
 }

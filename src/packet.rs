@@ -3,9 +3,10 @@ extern crate mio;
 
 use crate::buffer::NetworkBuffer;
 use crate::Error;
-use byteorder::{NetworkEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{NetworkEndian, ReadBytesExt};
 use std::any::Any;
 use std::io::Cursor;
+use std::sync::Arc;
 
 pub const PACKET_HEADER_SIZE: usize = 3; // 2 bytes for size, 1 byte for id
 pub const MAX_PACKET_BODY_SIZE: usize = 8192;
@@ -52,25 +53,30 @@ pub struct Packet {
 /// the 16 bit length field, and the peer reads the middle of the body as the next header and
 /// desynchronises for the rest of the connection.
 pub fn serialize_packet(body: Box<dyn PacketBody>) -> Result<Vec<u8>, Error> {
+    let (header, body_data) = serialize_header_and_body(body.as_ref())?;
+    Ok(header.iter().copied().chain(body_data).collect())
+}
+
+/// Serializes `body` like [`serialize_packet`], into bytes any number of connections can share.
+pub(crate) fn serialize_shared_packet(body: &dyn PacketBody) -> Result<Arc<[u8]>, Error> {
+    let (header, body_data) = serialize_header_and_body(body)?;
+    Ok(header.iter().copied().chain(body_data).collect())
+}
+
+fn serialize_header_and_body(
+    body: &dyn PacketBody,
+) -> Result<([u8; PACKET_HEADER_SIZE], Vec<u8>), Error> {
     // Serialize the packet body first so we know the size
-    let mut body_data: Vec<u8> = body.serialize()?;
+    let body_data = body.serialize()?;
 
     if body_data.len() >= MAX_PACKET_BODY_SIZE {
         return Err(Error::PacketTooLarge(body_data.len(), MAX_PACKET_BODY_SIZE));
     }
 
-    // Create payload and write header (body size and id)
-    let mut data: Vec<u8> = Vec::new();
-    data.write_u16::<NetworkEndian>(body_data.len() as u16)?;
-    data.write_u8(body.id())?;
-
     // TODO (Declan, 4/26/2019)
     // Need to add some sort of magic number to the header to make sure the packet was meant for us
-
-    // Combine the body and header
-    data.append(&mut body_data);
-
-    Ok(data)
+    let size = (body_data.len() as u16).to_be_bytes();
+    Ok(([size[0], size[1], body.id()], body_data))
 }
 
 /// The outcome of attempting to read a packet header off the front of a buffer.

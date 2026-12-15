@@ -52,6 +52,14 @@ Both are reported through the ordinary `ServerEvent::ClientDisconnected` (or
 `ClientEvent::Disconnected`) path, so there is no new event variant to handle. A merely
 *incomplete* packet is not a violation: the connection is left alone until the rest arrives.
 
+### Broadcasting
+`Server::send` serializes a packet once, for the first connected recipient it finds, and every
+other recipient shares those bytes, so a broadcast costs one serialization however many
+connections receive it. Each connection copies its queued packets into its outgoing buffer on
+its next writable tick, which is when `ServerEvent::SentPacket` is reported for it. A packet
+that fails to serialize, such as one whose body reaches `MAX_PACKET_BODY_SIZE`, is logged and
+dropped.
+
 `grubbnet::buffer::NetworkBuffer` exposes its `data` and `offset` fields publicly for
 convenience. `offset` is never trusted as a length: every method clamps it to `MAX_BUFFER_SIZE`
 before deriving an index from it, so no value of `offset` can cause an out-of-bounds access.
@@ -74,7 +82,7 @@ pub struct MessagePacket { pub msg: String }
 
 impl PacketBody for MessagePacket {
     fn box_clone(&self) -> Box<dyn PacketBody> {
-        // This is used internally. Hopefully it can be removed some day.
+        // Lets a `Box<dyn PacketBody>` be cloned.
         Box::new((*self).clone())
     }
 
